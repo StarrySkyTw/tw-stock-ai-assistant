@@ -418,6 +418,20 @@ export type PositionItem = {
   status: "open" | "closed" | string;
   created_at: string;
   updated_at: string;
+  journal?: PositionJournal | null;
+};
+
+export type PositionJournalInput = {
+  thesis?: string | null;
+  invalidation_price?: number | null;
+  review_trigger?: string | null;
+};
+
+export type PositionJournal = PositionJournalInput & {
+  id: number;
+  position_id: number;
+  created_at: string;
+  updated_at: string;
 };
 
 export type PositionDecisionAction = "sell" | "reduce" | "hold" | "add" | "watch";

@@ -1117,6 +1117,8 @@ def _float_or_none(value: object) -> float | None:
 async def _with_timeout(coro, fallback, timeout_seconds: float):
     try:
         return await asyncio.wait_for(coro, timeout=timeout_seconds)
+    except asyncio.CancelledError:
+        return fallback
     except Exception:
         return fallback
 

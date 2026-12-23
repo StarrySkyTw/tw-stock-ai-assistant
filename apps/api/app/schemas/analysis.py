@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Light = Literal["green", "yellow", "red"]
 MarketPhase = Literal["pre_open", "regular", "post_close", "closed"]
@@ -473,12 +473,36 @@ class WatchlistItem(WatchlistCreate):
     created_at: datetime
 
 
+class PositionJournalInput(BaseModel):
+    thesis: str | None = Field(default=None, max_length=1200)
+    invalidation_price: float | None = Field(default=None, gt=0)
+    review_trigger: str | None = Field(default=None, max_length=256)
+
+    @field_validator("thesis", "review_trigger", mode="before")
+    @classmethod
+    def strip_blank_text(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class PositionJournalItem(PositionJournalInput):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    position_id: int
+    created_at: datetime
+    updated_at: datetime
+
+
 class PositionCreate(BaseModel):
     symbol: str = Field(min_length=1, max_length=16)
     entry_price: float = Field(gt=0)
     quantity: float = Field(default=0, ge=0)
     highest_price: float | None = Field(default=None, gt=0)
     entry_date: date | None = None
+    journal: PositionJournalInput | None = None
 
 
 class PositionUpdate(BaseModel):
@@ -500,6 +524,7 @@ class PositionItem(BaseModel):
     status: str
     created_at: datetime
     updated_at: datetime
+    journal: PositionJournalItem | None = None
 
 
 class PositionDecisionSignal(BaseModel):

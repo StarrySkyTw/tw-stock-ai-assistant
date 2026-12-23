@@ -678,6 +678,104 @@ def test_positions_crud_and_idempotent_open_position():
     assert closed.json()["status"] == "closed"
 
 
+def test_position_journal_is_saved_and_updated_with_position():
+    from app.main import app
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/v1/positions",
+            json={
+                "symbol": "2330",
+                "entry_price": 900,
+                "quantity": 1000,
+                "journal": {
+                    "thesis": "月營收延續成長且守住季線。",
+                    "invalidation_price": 860,
+                    "review_trigger": "月營收公布後重新檢查",
+                },
+            },
+        )
+        updated = client.put(
+            f"/api/v1/positions/{created.json()['id']}/journal",
+            json={
+                "thesis": "法說會後確認訂單能見度。",
+                "invalidation_price": 870,
+                "review_trigger": "跌破季線或月營收轉弱",
+            },
+        )
+        listed = client.get("/api/v1/positions")
+
+    assert created.status_code == 200, created.text
+    assert created.json()["journal"]["invalidation_price"] == 860
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["journal"]["thesis"] == "法說會後確認訂單能見度。"
+    assert updated.json()["journal"]["invalidation_price"] == 870
+    assert listed.status_code == 200, listed.text
+    assert listed.json()[0]["journal"]["review_trigger"] == "跌破季線或月營收轉弱"
+
+
+def test_position_decision_reduces_when_personal_invalidation_is_triggered(monkeypatch):
+    from app.main import app
+    from app.services.analysis import AnalysisService
+
+    async def fake_analyze(self, symbol, entry_price=None, highest_price=None, atr_multiplier=2.0, market_risk=None, data_timeout_seconds=None):
+        return {
+            "data_sources": {
+                "price": "yahoo",
+                "fundamental": "twse-openapi",
+                "news": "twse-material",
+                "institutional": "twse-t86",
+                "margin": "twse-margin",
+            },
+            "technical": {"latest_close": 92.0, "ma": {"ma20": 95, "ma60": 90}, "volume_ratio": 0.8},
+            "sentiment": {"score": 0.0, "label": "neutral", "summary": "重大消息中性。", "headlines": []},
+            "fundamental_gate": {"status": "pass", "metrics": {"revenue_yoy": 12.0, "revenue_mom": 2.0}},
+            "valuation_gate": {"status": "watch"},
+            "risk_lights": {"composite": "green"},
+            "research_decision": {
+                "stance": "worth_research",
+                "confidence": "高",
+                "next_action": "守住支撐後再觀察。",
+                "do_not_chase_reason": None,
+                "review_triggers": ["月營收公布後重新檢查。"],
+            },
+            "timing_gate": {
+                "status": "pass",
+                "support_zone": "MA20 95 / MA60 90",
+                "no_chase_zone": "急拉不追",
+                "invalidation_price": 85.0,
+            },
+            "margin": {"five_day_change": 0, "twenty_day_change": 0},
+            "institutional": {"five_day_total": 0, "twenty_day_total": 0},
+            "stop_loss": {"ma60_stop_triggered": False, "ma20_stop_triggered": False},
+            "price_plan": {"position_size_hint": "維持原部位。"},
+            "reasons": ["價格仍守在主要支撐附近。"],
+            "risks": [],
+        }
+
+    monkeypatch.setattr(AnalysisService, "analyze", fake_analyze)
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/v1/positions",
+            json={
+                "symbol": "2330",
+                "entry_price": 100,
+                "quantity": 10,
+                "journal": {"invalidation_price": 95, "review_trigger": "跌破失效價"},
+            },
+        )
+        response = client.get("/api/v1/positions/decisions")
+
+    assert created.status_code == 200, created.text
+    assert response.status_code == 200, response.text
+    decision = response.json()[0]
+    assert decision["action"] == "reduce"
+    assert decision["priority_factors"][0]["kind"] == "plan"
+    assert decision["priority_factors"][0]["tone"] == "risk"
+    assert "你的失效價" in decision["headline"]
+
+
 def test_position_decision_prioritizes_event_and_revenue_risk(monkeypatch):
     from app.main import app
     from app.services.analysis import AnalysisService
@@ -876,6 +974,18 @@ def test_daily_job_includes_open_position_alerts():
     body = response.json()
     assert body["position_alerts"]
     assert any(alert["symbol"] == "2317" for alert in body["position_alerts"])
+
+
+@pytest.mark.asyncio
+async def test_analysis_timeout_helper_uses_fallback_for_cancelled_provider():
+    from app.services.analysis import _with_timeout
+
+    async def cancelled_provider():
+        raise asyncio.CancelledError()
+
+    result = await _with_timeout(cancelled_provider(), "fallback", 1.0)
+
+    assert result == "fallback"
 
 
 def test_daily_job_includes_watchlist_price_alerts():

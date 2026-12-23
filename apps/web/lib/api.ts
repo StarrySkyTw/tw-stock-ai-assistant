@@ -8,6 +8,7 @@ import type {
   MarketOverviewResponse,
   PositionDecisionItem,
   PositionItem,
+  PositionJournalInput,
   WatchlistItem
 } from "./types";
 
@@ -136,9 +137,20 @@ export async function savePosition(payload: {
   quantity?: number;
   highest_price?: number | null;
   entry_date?: string | null;
+  journal?: PositionJournalInput | null;
 }): Promise<PositionItem> {
   return sendJson<PositionItem>("/api/v1/positions", {
     method: "POST",
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function savePositionJournal(
+  id: number,
+  payload: PositionJournalInput
+): Promise<PositionItem> {
+  return sendJson<PositionItem>(`/api/v1/positions/${id}/journal`, {
+    method: "PUT",
     body: JSON.stringify(payload)
   });
 }

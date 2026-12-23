@@ -196,6 +196,16 @@ class Position(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(String(32), default="open")
 
 
+class PositionJournal(Base, TimestampMixin):
+    __tablename__ = "position_journals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    position_id: Mapped[int] = mapped_column(ForeignKey("positions.id"), unique=True, index=True)
+    thesis: Mapped[str | None] = mapped_column(Text)
+    invalidation_price: Mapped[float | None] = mapped_column(Float)
+    review_trigger: Mapped[str | None] = mapped_column(String(256))
+
+
 class WatchlistItem(Base, TimestampMixin):
     __tablename__ = "watchlists"
 

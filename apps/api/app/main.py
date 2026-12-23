@@ -5,11 +5,38 @@ import asyncio
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
 
 from app import models  # noqa: F401
 from app.api.routes import analysis, backtests, jobs, market, notifications, positions, radar, reports, watchlist
 from app.core.config import get_settings
 from app.core.database import Base, engine
+
+
+class NoCacheMiddleware:
+    def __init__(self, app, api_prefix: str) -> None:
+        self.app = app
+        self.api_prefix = api_prefix
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path") or ""
+        should_disable_cache = path.startswith(self.api_prefix) or path == "/" or path.endswith(".html")
+        if not should_disable_cache:
+            await self.app(scope, receive, send)
+            return
+
+        async def send_no_cache(message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+                headers["Pragma"] = "no-cache"
+            await send(message)
+
+        await self.app(scope, receive, send_no_cache)
 
 
 @asynccontextmanager
@@ -36,15 +63,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-
-    @app.middleware("http")
-    async def no_cache_dynamic_responses(request, call_next):
-        response = await call_next(request)
-        path = request.url.path
-        if path.startswith(settings.api_prefix) or path == "/" or path.endswith(".html"):
-            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-            response.headers["Pragma"] = "no-cache"
-        return response
+    app.add_middleware(NoCacheMiddleware, api_prefix=settings.api_prefix)
 
     app.include_router(analysis.router, prefix=settings.api_prefix)
     app.include_router(market.router, prefix=settings.api_prefix)

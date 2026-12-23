@@ -8,8 +8,15 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.models import Instrument, Position
-from app.schemas import PositionCreate, PositionDecisionItem, PositionItem, PositionUpdate
+from app.models import Instrument, Position, PositionJournal
+from app.schemas import (
+    PositionCreate,
+    PositionDecisionItem,
+    PositionItem,
+    PositionJournalInput,
+    PositionJournalItem,
+    PositionUpdate,
+)
 from app.services.analysis import AnalysisService
 from app.services.future_outlook import build_fallback_future_outlook, build_future_outlook
 from app.services.market_context import build_market_context
@@ -61,11 +68,11 @@ async def list_positions(
     status: str = Query(default="open", pattern="^(open|closed|all)$"),
     db: Session = Depends(get_db),
 ) -> list[PositionItem]:
-    query = db.query(Position, Instrument).join(Instrument, Position.instrument_id == Instrument.id)
+    query = _position_query(db)
     if status != "all":
         query = query.filter(Position.status == status)
     rows = query.order_by(Position.created_at.desc()).all()
-    return [_serialize_position(position, instrument) for position, instrument in rows]
+    return [_serialize_position(position, instrument, journal) for position, instrument, journal in rows]
 
 
 @router.get("/decisions", response_model=list[PositionDecisionItem])
@@ -73,15 +80,17 @@ async def list_position_decisions(
     status: str = Query(default="open", pattern="^(open|closed|all)$"),
     db: Session = Depends(get_db),
 ) -> list[PositionDecisionItem]:
-    query = db.query(Position, Instrument).join(Instrument, Position.instrument_id == Instrument.id)
+    query = _position_query(db)
     if status != "all":
         query = query.filter(Position.status == status)
     rows = query.order_by(Position.created_at.desc()).all()
     service = AnalysisService()
     analysis_timeout = get_settings().analysis_background_timeout_seconds
 
-    async def analyze_position(position: Position, instrument: Instrument) -> PositionDecisionItem:
-        item = _serialize_position(position, instrument)
+    async def analyze_position(
+        position: Position, instrument: Instrument, journal: PositionJournal | None
+    ) -> PositionDecisionItem:
+        item = _serialize_position(position, instrument, journal)
         try:
             analysis = await service.analyze(
                 instrument.symbol,
@@ -93,7 +102,9 @@ async def list_position_decisions(
             return _fallback_position_decision(item, exc)
         return _build_position_decision(item, analysis)
 
-    return await asyncio.gather(*(analyze_position(position, instrument) for position, instrument in rows))
+    return await asyncio.gather(
+        *(analyze_position(position, instrument, journal) for position, instrument, journal in rows)
+    )
 
 
 @router.post("", response_model=PositionItem)
@@ -110,9 +121,10 @@ async def create_position(payload: PositionCreate, db: Session = Depends(get_db)
         existing.quantity = payload.quantity
         existing.highest_price = payload.highest_price
         existing.entry_date = payload.entry_date
+        journal = _upsert_position_journal(db, existing, payload.journal)
         db.commit()
         db.refresh(existing)
-        return _serialize_position(existing, instrument)
+        return _serialize_position(existing, instrument, journal)
 
     position = Position(
         instrument_id=instrument.id,
@@ -123,9 +135,11 @@ async def create_position(payload: PositionCreate, db: Session = Depends(get_db)
         status="open",
     )
     db.add(position)
+    db.flush()
+    journal = _upsert_position_journal(db, position, payload.journal)
     db.commit()
     db.refresh(position)
-    return _serialize_position(position, instrument)
+    return _serialize_position(position, instrument, journal)
 
 
 @router.patch("/{position_id}", response_model=PositionItem)
@@ -146,7 +160,28 @@ async def update_position(
         setattr(position, key, value)
     db.commit()
     db.refresh(position)
-    return _serialize_position(position, instrument)
+    return _serialize_position(position, instrument, _position_journal(db, position.id))
+
+
+@router.put("/{position_id}/journal", response_model=PositionItem)
+async def save_position_journal(
+    position_id: int,
+    payload: PositionJournalInput,
+    db: Session = Depends(get_db),
+) -> PositionItem:
+    position = db.get(Position, position_id)
+    if not position:
+        raise HTTPException(status_code=404, detail="Position not found.")
+    instrument = db.get(Instrument, position.instrument_id)
+    if not instrument:
+        raise HTTPException(status_code=404, detail="Instrument not found.")
+
+    journal = _upsert_position_journal(db, position, payload)
+    db.commit()
+    db.refresh(position)
+    if journal:
+        db.refresh(journal)
+    return _serialize_position(position, instrument, journal)
 
 
 @router.delete("/{position_id}", response_model=PositionItem)
@@ -160,7 +195,7 @@ async def close_position(position_id: int, db: Session = Depends(get_db)) -> Pos
     position.status = "closed"
     db.commit()
     db.refresh(position)
-    return _serialize_position(position, instrument)
+    return _serialize_position(position, instrument, _position_journal(db, position.id))
 
 
 def _get_or_create_instrument(db: Session, symbol: str) -> Instrument:
@@ -174,7 +209,37 @@ def _get_or_create_instrument(db: Session, symbol: str) -> Instrument:
     return instrument
 
 
-def _serialize_position(position: Position, instrument: Instrument) -> PositionItem:
+def _position_query(db: Session):
+    return (
+        db.query(Position, Instrument, PositionJournal)
+        .join(Instrument, Position.instrument_id == Instrument.id)
+        .outerjoin(PositionJournal, PositionJournal.position_id == Position.id)
+    )
+
+
+def _position_journal(db: Session, position_id: int) -> PositionJournal | None:
+    return db.query(PositionJournal).filter(PositionJournal.position_id == position_id).first()
+
+
+def _upsert_position_journal(
+    db: Session, position: Position, payload: PositionJournalInput | None
+) -> PositionJournal | None:
+    if payload is None:
+        return _position_journal(db, position.id)
+
+    journal = _position_journal(db, position.id)
+    if journal is None:
+        journal = PositionJournal(position_id=position.id)
+        db.add(journal)
+    journal.thesis = payload.thesis
+    journal.invalidation_price = payload.invalidation_price
+    journal.review_trigger = payload.review_trigger
+    return journal
+
+
+def _serialize_position(
+    position: Position, instrument: Instrument, journal: PositionJournal | None = None
+) -> PositionItem:
     return PositionItem(
         id=position.id,
         symbol=instrument.symbol,
@@ -186,6 +251,19 @@ def _serialize_position(position: Position, instrument: Instrument) -> PositionI
         status=position.status,
         created_at=position.created_at,
         updated_at=position.updated_at,
+        journal=_serialize_position_journal(journal) if journal else None,
+    )
+
+
+def _serialize_position_journal(journal: PositionJournal) -> PositionJournalItem:
+    return PositionJournalItem(
+        id=journal.id,
+        position_id=journal.position_id,
+        thesis=journal.thesis,
+        invalidation_price=journal.invalidation_price,
+        review_trigger=journal.review_trigger,
+        created_at=journal.created_at,
+        updated_at=journal.updated_at,
     )
 
 
@@ -213,8 +291,11 @@ def _build_position_decision(position: PositionItem, analysis: dict[str, Any]) -
         if latest_close is not None and position.entry_price
         else None
     )
+    journal_signal = _journal_signal(position, latest_close)
+    journal_invalidation_broken = bool(journal_signal and journal_signal["tone"] == "risk")
 
     priority_factors = [
+        *([journal_signal] if journal_signal else []),
         _event_signal(analysis, data_sources),
         _revenue_signal(analysis, data_sources),
         *market_context["signals"],
@@ -232,6 +313,7 @@ def _build_position_decision(position: PositionItem, analysis: dict[str, Any]) -
         market_context=market_context,
         priority_factors=priority_factors,
         unrealized_pnl_percent=unrealized_pnl_percent,
+        journal_invalidation_broken=journal_invalidation_broken,
     )
     confidence = _position_confidence(analysis, data_sources, market_context, priority_factors, latest_close)
     headline = _position_headline(action, market_context, priority_factors, unrealized_pnl_percent)
@@ -262,7 +344,7 @@ def _build_position_decision(position: PositionItem, analysis: dict[str, Any]) -
         bullish_factors=bullish_factors[:5],
         risk_factors=risk_factors[:6],
         future_outlook=future_outlook,
-        next_review_triggers=_position_review_triggers(analysis, market_context),
+        next_review_triggers=_position_review_triggers(position, analysis, market_context),
         data_quality=_position_data_quality(data_sources, market_context),
     )
 
@@ -393,6 +475,38 @@ def _market_signal(analysis: dict[str, Any]) -> dict[str, Any]:
     return _signal("market", "大盤風險", "大盤綜合燈號為黃燈，部位不宜過度放大。", "neutral", 2)
 
 
+def _journal_signal(position: PositionItem, latest_close: float | None) -> dict[str, Any] | None:
+    journal = position.journal
+    invalidation_price = _positive_float_or_none(journal.invalidation_price) if journal else None
+    if invalidation_price is None or latest_close is None:
+        return None
+    if latest_close <= invalidation_price:
+        return _signal(
+            "plan",
+            "你的操作計畫",
+            f"現價 {latest_close:.2f} 已跌破你設定的失效價 {invalidation_price:.2f}，原本假設需要重新檢查。",
+            "risk",
+            0,
+        )
+
+    gap_percent = (latest_close / invalidation_price - 1) * 100
+    if gap_percent <= 3:
+        return _signal(
+            "plan",
+            "你的操作計畫",
+            f"距離你設定的失效價 {invalidation_price:.2f} 僅 {gap_percent:.1f}%，暫停加碼並準備重算。",
+            "neutral",
+            0,
+        )
+    return _signal(
+        "plan",
+        "你的操作計畫",
+        f"自訂失效價 {invalidation_price:.2f}，目前仍高出 {gap_percent:.1f}%。",
+        "neutral",
+        0,
+    )
+
+
 def _decide_position_action(
     *,
     analysis: dict[str, Any],
@@ -401,6 +515,7 @@ def _decide_position_action(
     market_context: dict[str, Any],
     priority_factors: list[dict[str, Any]],
     unrealized_pnl_percent: float | None,
+    journal_invalidation_broken: bool,
 ) -> str:
     trusted_price = latest_close is not None and is_trusted_source(data_sources.get("price"), "price")
     if not trusted_price:
@@ -420,6 +535,10 @@ def _decide_position_action(
     invalidation_price = _float_or_none(analysis.get("timing_gate", {}).get("invalidation_price"))
     invalidation_broken = bool(invalidation_price is not None and latest_close <= invalidation_price)
 
+    if journal_invalidation_broken:
+        if event_risk or revenue_risk or stop_triggered or invalidation_broken:
+            return "sell"
+        return "reduce"
     if event_risk and (revenue_risk or stop_triggered or invalidation_broken):
         return "sell" if stop_triggered or invalidation_broken or (unrealized_pnl_percent is not None and unrealized_pnl_percent <= -8) else "reduce"
     if event_risk or revenue_risk:
@@ -459,8 +578,12 @@ def _position_headline(action: str, market_context: dict[str, Any], priority_fac
     priority_risk = next((signal for signal in priority_factors if signal["tone"] == "risk"), None)
     pnl_text = "" if pnl_percent is None else f"未實現損益 {pnl_percent:+.1f}%："
     if action == "sell":
+        if priority_risk and priority_risk["kind"] == "plan":
+            return f"{pnl_text}你的失效價已觸發，先做離場檢查"
         return f"{pnl_text}重大風險優先，先做離場檢查"
     if action == "reduce":
+        if priority_risk and priority_risk["kind"] == "plan":
+            return f"{pnl_text}你的失效價已觸發，偏向減碼控風險"
         reason = priority_risk["label"] if priority_risk else "風險條件"
         return f"{pnl_text}{reason}偏弱，偏向減碼控風險"
     if action == "add":
@@ -475,6 +598,15 @@ def _position_headline(action: str, market_context: dict[str, Any], priority_fac
 def _position_rationale(action: str, analysis: dict[str, Any], market_context: dict[str, Any], priority_factors: list[dict[str, Any]]) -> str:
     priority_text = "；".join(signal["detail"] for signal in priority_factors[:4])
     next_action = str(analysis.get("research_decision", {}).get("next_action") or "")
+    plan_risk = next(
+        (signal for signal in priority_factors if signal["kind"] == "plan" and signal["tone"] == "risk"),
+        None,
+    )
+    if plan_risk and action in {"sell", "reduce"}:
+        return (
+            f"你設定的風險門檻已經觸發：{plan_risk['detail']}。"
+            f"先依自己的操作計畫控管部位，再用新聞、政治、營收與 K 線確認是否需要進一步離場。{next_action}"
+        )
     if market_context.get("event_window") and action == "hold":
         return (
             f"本輪先把事件催化與籌碼情境放在價格訊號前面：{priority_text}。"
@@ -489,15 +621,23 @@ def _position_rationale(action: str, analysis: dict[str, Any], market_context: d
     return "資料品質不足時不做買賣判斷；先把均價與股數保存，等重大消息、營收與價格資料同步後再看。"
 
 
-def _position_review_triggers(analysis: dict[str, Any], market_context: dict[str, Any]) -> list[str]:
+def _position_review_triggers(
+    position: PositionItem, analysis: dict[str, Any], market_context: dict[str, Any]
+) -> list[str]:
     triggers = list(analysis.get("research_decision", {}).get("review_triggers", []))
+    journal = position.journal
+    personal_triggers: list[str] = []
+    if journal and journal.review_trigger:
+        personal_triggers.append(f"你的複查條件：{journal.review_trigger}")
+    if journal and journal.invalidation_price:
+        personal_triggers.append(f"跌破你設定的失效價 {journal.invalidation_price:.2f} 時立即重新檢查。")
     priority = [
         *market_context.get("review_triggers", []),
         "重大新聞、政策、政治或地緣風險出現時立即重算。",
         "月營收、財報、法說會公告後優先重新判斷。",
         "跌破失效價、MA60 或 ATR 停損價時檢查是否減碼或離場。",
     ]
-    return [*priority, *triggers][:6]
+    return _unique_text([*personal_triggers, *priority, *triggers])[:6]
 
 
 def _position_data_quality(data_sources: dict[str, str], market_context: dict[str, Any]) -> list[str]:
@@ -532,6 +672,17 @@ def _has_priority_risk(signals: list[dict[str, Any]], kind: str) -> bool:
 
 def _has_priority_positive(signals: list[dict[str, Any]], kind: str) -> bool:
     return any(signal["kind"] == kind and signal["tone"] == "positive" for signal in signals)
+
+
+def _unique_text(values: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        text = str(value).strip()
+        if text and text not in seen:
+            seen.add(text)
+            result.append(text)
+    return result
 
 
 def _signal(kind: str, label: str, detail: str, tone: str, priority: int) -> dict[str, Any]:

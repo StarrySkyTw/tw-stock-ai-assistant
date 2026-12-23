@@ -13,7 +13,8 @@ import {
   fetchMarketOverview,
   fetchPositionDecisions,
   fetchWatchlist,
-  savePosition
+  savePosition,
+  savePositionJournal
 } from "@/lib/api";
 import { formatGateStatus, formatNumber, formatResearchStance } from "@/lib/format";
 import {
@@ -49,6 +50,7 @@ import type {
   MarketScanResponse,
   PositionDecisionItem,
   PositionFutureOutlook,
+  PositionJournalInput,
   WatchlistItem
 } from "@/lib/types";
 
@@ -299,6 +301,22 @@ export function Dashboard() {
     }
   }, []);
 
+  const handleSavePositionJournal = useCallback(async (id: number, journal: PositionJournalInput) => {
+    setPositionsLoading(true);
+    setNotice(null);
+    try {
+      await savePositionJournal(id, journal);
+      setPositionDecisions(await fetchPositionDecisions("open"));
+      setNotice("操作計畫已保存，持股建議已依你的失效條件重新計算。");
+      return true;
+    } catch {
+      setNotice("操作計畫暫時無法保存；原本的庫存資料沒有變更。");
+      return false;
+    } finally {
+      setPositionsLoading(false);
+    }
+  }, []);
+
   const handleCreateScan = useCallback(async () => {
     setScanLoading(true);
     setNotice(null);
@@ -355,6 +373,7 @@ export function Dashboard() {
             }
           }}
           onSave={handleSavePosition}
+          onSaveJournal={handleSavePositionJournal}
           onSelectSymbol={handleOpenSymbol}
         />
       );
@@ -876,6 +895,7 @@ function PositionsView({
   onFormChange,
   onRefresh,
   onSave,
+  onSaveJournal,
   onSelectSymbol
 }: {
   decisions: PositionDecisionItem[];
@@ -886,6 +906,7 @@ function PositionsView({
   onFormChange: (patch: Partial<PositionForm>) => void;
   onRefresh: () => void;
   onSave: () => void;
+  onSaveJournal: (id: number, journal: PositionJournalInput) => Promise<boolean>;
   onSelectSymbol: (symbol: string, view?: ViewKey) => void;
 }) {
   return (
@@ -919,7 +940,13 @@ function PositionsView({
       <div className="grid gap-3">
         {decisions.length ? (
           [...decisions].sort(comparePositionUrgency).map((decision) => (
-            <PositionDecisionCard key={decision.position.id} decision={decision} onClose={onClose} onSelectSymbol={onSelectSymbol} />
+            <PositionDecisionCard
+              key={decision.position.id}
+              decision={decision}
+              onClose={onClose}
+              onSaveJournal={onSaveJournal}
+              onSelectSymbol={onSelectSymbol}
+            />
           ))
         ) : (
           <EmptyState
@@ -1229,10 +1256,12 @@ function DataQualityView({
 function PositionDecisionCard({
   decision,
   onClose,
+  onSaveJournal,
   onSelectSymbol
 }: {
   decision: PositionDecisionItem;
   onClose: (id: number, symbol: string) => void;
+  onSaveJournal: (id: number, journal: PositionJournalInput) => Promise<boolean>;
   onSelectSymbol: (symbol: string, view?: ViewKey) => void;
 }) {
   const tone = positionActionTone(decision.action);
@@ -1271,12 +1300,158 @@ function PositionDecisionCard({
         </div>
       </div>
       {decision.future_outlook ? <FutureOutlookPanel outlook={decision.future_outlook} /> : null}
+      <PositionPlanEditor
+        journal={decision.position.journal}
+        latestClose={decision.latest_close}
+        positionId={decision.position.id}
+        onSave={onSaveJournal}
+      />
       <div className="mt-4 flex justify-end gap-2">
         <button className="focus-ring rounded-lg border border-[#cbd7e2] bg-[#fbfdff] px-4 py-2 text-sm font-black text-[#1f3349] hover:bg-[#eef4f8]" type="button" onClick={() => onSelectSymbol(decision.position.symbol, "research")}>檢視研究</button>
         <button className="focus-ring rounded-lg border border-[#f3b6bb] bg-[#fff7f7] px-4 py-2 text-sm font-black text-[#b4232c] hover:bg-[#fff1f2]" type="button" onClick={() => onClose(decision.position.id, decision.position.symbol)}>標記結清</button>
       </div>
     </article>
   );
+}
+
+type PositionPlanForm = {
+  invalidationPrice: string;
+  reviewTrigger: string;
+  thesis: string;
+};
+
+function PositionPlanEditor({
+  journal,
+  latestClose,
+  onSave,
+  positionId
+}: {
+  journal: PositionDecisionItem["position"]["journal"];
+  latestClose: number | null | undefined;
+  onSave: (id: number, journal: PositionJournalInput) => Promise<boolean>;
+  positionId: number;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [form, setForm] = useState<PositionPlanForm>(() => buildPositionPlanForm(journal));
+
+  useEffect(() => {
+    if (!editing) setForm(buildPositionPlanForm(journal));
+  }, [editing, journal]);
+
+  const hasPlan = Boolean(journal?.thesis || journal?.invalidation_price || journal?.review_trigger);
+  const isInvalidationTriggered = Boolean(
+    latestClose !== null &&
+      latestClose !== undefined &&
+      journal?.invalidation_price !== null &&
+      journal?.invalidation_price !== undefined &&
+      latestClose <= journal.invalidation_price
+  );
+
+  const savePlan = async () => {
+    const invalidationPrice = parseOptionalPositiveNumber(form.invalidationPrice);
+    if (form.invalidationPrice.trim() && invalidationPrice === null) return;
+
+    setSaving(true);
+    const saved = await onSave(positionId, {
+      thesis: form.thesis.trim() || null,
+      invalidation_price: invalidationPrice,
+      review_trigger: form.reviewTrigger.trim() || null
+    });
+    setSaving(false);
+    if (saved) setEditing(false);
+  };
+
+  return (
+    <section className="mt-4 border-t border-[#e2e8f0] pt-4" aria-label="你的操作計畫">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="text-xs font-black uppercase tracking-[0.08em] text-[#64748b]">你的操作計畫</div>
+          <p className={`mt-1 text-sm font-semibold leading-6 ${isInvalidationTriggered ? "text-[#b4232c]" : "text-[#526174]"}`}>
+            {isInvalidationTriggered
+              ? `失效價 ${formatNumber(journal?.invalidation_price, 2)} 已觸發，先檢查部位。`
+              : journal?.invalidation_price
+                ? `失效價 ${formatNumber(journal.invalidation_price, 2)}${latestClose === null || latestClose === undefined ? "" : `，現價 ${formatNumber(latestClose, 2)}`}`
+                : hasPlan
+                  ? "已保存投資假設與複查條件。"
+                  : "尚未設定個人假設、失效價與複查條件。"}
+          </p>
+        </div>
+        <button
+          className="focus-ring rounded-lg border border-[#cbd7e2] bg-[#fbfdff] px-3 py-2 text-sm font-black text-[#1f3349] hover:bg-[#eef4f8]"
+          type="button"
+          aria-expanded={editing}
+          onClick={() => setEditing((current) => !current)}
+        >
+          {editing ? "收起" : hasPlan ? "調整計畫" : "設定計畫"}
+        </button>
+      </div>
+      {hasPlan && !editing ? (
+        <div className="mt-3 grid gap-2 text-sm font-semibold leading-6 text-[#526174] md:grid-cols-3">
+          <div>{journal?.thesis ? `假設：${journal.thesis}` : "假設：尚未記錄"}</div>
+          <div>{journal?.review_trigger ? `複查：${journal.review_trigger}` : "複查：尚未設定"}</div>
+          <div>{journal?.invalidation_price ? `失效價：${formatNumber(journal.invalidation_price, 2)}` : "失效價：尚未設定"}</div>
+        </div>
+      ) : null}
+      {editing ? (
+        <div className="mt-3 grid gap-3 border-t border-[#eef2f6] pt-3 md:grid-cols-[minmax(0,1fr)_180px]">
+          <label className="block md:col-span-2">
+            <span className="text-xs font-black text-[#526174]">買進假設</span>
+            <textarea
+              className="stockai-field focus-ring mt-1 min-h-24 w-full resize-y rounded-lg border border-[#cbd7e2] bg-white px-3 py-2 text-sm font-semibold leading-6 text-[#0c1b2a]"
+              maxLength={1200}
+              placeholder="例如：月營收維持成長、守住季線，等待法說驗證。"
+              value={form.thesis}
+              onChange={(event) => setForm((current) => ({ ...current, thesis: event.target.value }))}
+            />
+          </label>
+          <PositionField
+            label="失效價"
+            placeholder="例如 850"
+            type="number"
+            value={form.invalidationPrice}
+            onChange={(value) => setForm((current) => ({ ...current, invalidationPrice: value }))}
+          />
+          <label className="block">
+            <span className="text-xs font-black text-[#526174]">複查觸發</span>
+            <input
+              className="stockai-field focus-ring mt-1 h-11 w-full rounded-lg border border-[#cbd7e2] bg-white px-3 text-sm font-bold text-[#0c1b2a]"
+              maxLength={256}
+              placeholder="例如：月營收公布、跌破季線"
+              value={form.reviewTrigger}
+              onChange={(event) => setForm((current) => ({ ...current, reviewTrigger: event.target.value }))}
+            />
+          </label>
+          <div className="flex items-end justify-end gap-2 md:col-span-2">
+            <button
+              className="focus-ring rounded-lg border border-[#cbd7e2] bg-[#fbfdff] px-3 py-2 text-sm font-black text-[#1f3349] hover:bg-[#eef4f8]"
+              type="button"
+              disabled={saving}
+              onClick={() => setEditing(false)}
+            >
+              取消
+            </button>
+            <button
+              className="focus-ring rounded-lg bg-[#0f6b4f] px-4 py-2 text-sm font-black text-white hover:bg-[#0b5c43]"
+              type="button"
+              disabled={saving}
+              onClick={() => void savePlan()}
+            >
+              {saving ? "儲存中" : "保存計畫"}
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function buildPositionPlanForm(journal: PositionDecisionItem["position"]["journal"]): PositionPlanForm {
+  return {
+    thesis: journal?.thesis ?? "",
+    invalidationPrice: journal?.invalidation_price?.toString() ?? "",
+    reviewTrigger: journal?.review_trigger ?? ""
+  };
 }
 
 function CandidateFutureSummary({ candidate }: { candidate: MarketScanCandidate }) {
